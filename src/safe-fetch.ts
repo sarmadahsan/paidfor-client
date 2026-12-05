@@ -24,6 +24,7 @@ import { deriveNonce } from "./nonce.js";
 import { PriceBook, USDC_BY_NETWORK, atomicToUsdc, exceedsRatio, quoteRatio, resourceKey, usdToAtomic, usdcStringToAtomic, type ReferenceSource } from "./price.js";
 import { DEFAULT_MAX_RATIO, REFUSED_OUTCOMES, UNREPORTED_REFUSALS, buildProof, failureLabels, harnessOutcome } from "./proof.js";
 import { receiptWarnings, writeReceipt, type Outcome, type Receipt } from "./receipt.js";
+import { PayoutProofs, type PayoutProofCheck, type PayoutProofOptions } from "./payout-proof.js";
 import { PROJECT_RULE, TEAM_ORIGIN, TeamClient, cleanProject, outcomeFor, type TeamDecision, type TeamOptions, type TeamReceipt, type TeamRefusalReason } from "./team.js";
 import { ALL_VALIDATORS, MAX_BODY_BYTES, type ValidatorName } from "./taxonomy.js";
 import { CLIENT_ID, buildPayloadV2, sendTelemetry } from "./telemetry.js";
@@ -85,6 +86,17 @@ export interface SafeFetchOptions {
    * rotate addresses. A seller the index does not know, or knows without an address on record, gets neither.
    */
   refuseUnknownPayTo?: boolean;
+  /**
+   * Read the seller's DNS payout proof (x402-foundation/x402#4524: a `_x402-payto` TXT record on its domain) when the
+   * quote's pay-to is one the index has not seen this seller settle to, or the index has no address for the seller.
+   * A proof that exists and does not list the pay-to refuses with `refused_pay_to` (warning `payout_proof_mismatch`),
+   * whatever `refuseUnknownPayTo` says: the seller has said in DNS where it gets paid. A pay-to the proof does list is
+   * recorded on the receipt and gets no `unknown_pay_to` warning. No proof, or DNS that can't be read in time
+   * (`unchecked`, never read as absent or verified), changes nothing. Pay-to addresses the index already knows cost no
+   * lookup. `true` uses DNS-over-HTTPS (Cloudflare) through `fetch`; pass options for another resolver. Default false.
+   * Experimental while x402-foundation/x402#4524 is in review.
+   */
+  payoutProofs?: boolean | PayoutProofOptions;
   /** Refuse quotes above reference * ratio. Default 1.1. */
   maxOverListedRatio?: number;
   /** Seller verdicts that block payment. Default ["avoid"]. "caution", when not listed here, is logged once every check (and the approval) let the payment go ahead. */
@@ -394,6 +406,9 @@ export function safeFetch(wallet: WalletLike, options: SafeFetchOptions): SafeFe
   if (options.frozen !== undefined && typeof options.frozen !== "boolean") throw new TypeError("safeFetch: frozen must be a boolean");
   const frozenOpt = options.frozen === true;
   const refuseUnknownPayTo = options.refuseUnknownPayTo === true;
+  const payoutProofs = options.payoutProofs
+    ? new PayoutProofs({ fetchImpl: baseFetch, timeoutMs: indexTimeoutMs, ...(typeof options.payoutProofs === "object" ? options.payoutProofs : {}) })
+    : undefined;
   const rpcUrl = options.rpcUrl === false ? undefined : (options.rpcUrl ?? RPC_BY_NETWORK[network]);
   if (rpcUrl !== undefined) {
     let ok = false;
@@ -876,9 +891,25 @@ export function safeFetch(wallet: WalletLike, options: SafeFetchOptions): SafeFe
 
       // 2b. The pay-to address against what the index has seen this seller settle to (0.8.0). A warning by default,
       // since sellers rotate addresses; `refuseUnknownPayTo` refuses. A seller the index does not know, or knows without
-      // an address on record, is not judged.
+      // an address on record, is not judged by the index.
       const payTo = norm.payTo.toLowerCase();
-      if (i.pay_to_addresses && !i.pay_to_addresses.includes(payTo)) {
+      // With `payoutProofs`, a pay-to the index has not seen (or a seller it has no address for) is also checked against
+      // the payout proof the seller publishes in DNS. A proof that leaves the address out refuses on its own.
+      let proof: PayoutProofCheck | undefined;
+      if (payoutProofs && !i.pay_to_addresses?.includes(payTo)) {
+        proof = await payoutProofs.check(hostname, payTo);
+        r.payout_proof = proof;
+        if (proof.outcome === "mismatch") {
+          const proven = proof.proven ?? [];
+          const message = `the quote pays ${payTo}, which is not in the payout proof ${hostname} publishes in DNS (${proven.join(", ")})`;
+          r.warnings = [...(r.warnings ?? []), { code: "payout_proof_mismatch", pay_to: payTo, proven_pay_to: proven, message }];
+          refusal = { code: "refused_pay_to", message: `refused to pay ${usd} for ${req.url}: ${message}.${sellerLink}`, sellerUrl: i.seller_url };
+          return { abort: true, reason: refusal.message };
+        }
+      }
+      // A pay-to the seller's own proof lists is not unknown: the warning (and the opt-in refusal) is for an address
+      // nothing vouches for. The receipt still records the proof.
+      if (i.pay_to_addresses && !i.pay_to_addresses.includes(payTo) && proof?.outcome !== "verified") {
         const known = i.pay_to_addresses;
         const message = `the quote pays ${payTo}, which is not among the ${known.length === 1 ? "address" : `${known.length} addresses`} paidfor.dev has seen ${host} settle to (${known.join(", ")})`;
         r.warnings = [...(r.warnings ?? []), { code: "unknown_pay_to", pay_to: payTo, known_pay_to: known, message }];

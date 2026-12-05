@@ -11,6 +11,14 @@
   in `package.json`. `package.json` gains `repository` (trusted publishing requires it to match) and `publishConfig`
   (`access: public`, `provenance: true`). The owner's one-time npm setup and what to do when a run fails are in
   `docs/releasing.md`. Nothing in the library changed.
+- **Seller payout proofs.** `payoutProofs` (default `false`) reads the `_x402-payto` DNS record a seller publishes
+  ([x402-foundation/x402#4524](https://github.com/x402-foundation/x402/pull/4524)) when the index has not seen the
+  quote's pay-to for that seller, or has no address for it. A proof that leaves the pay-to out refuses with
+  `refused_pay_to` and a `payout_proof_mismatch` warning; a proof that lists it is recorded as `receipt.payout_proof`
+  and drops the `unknown_pay_to` warning (and the `refuseUnknownPayTo` refusal). No proof changes nothing; DNS that
+  can't be read is `unchecked`, never absent or verified, and leaves the index's checks as they are. A pay-to the index
+  knows costs no lookup. No new dependency. `PayoutProofs` is exported for checking a proof yourself. Experimental
+  while the extension is in review. Issue #14.
 
 ## 0.8.0
 

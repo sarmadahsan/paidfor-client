@@ -4,6 +4,7 @@ export type { Receipt, Outcome, ReceiptWarning, FormatWarning, PayToWarning } fr
 export { deriveNonce, NONCE_KEY, type NonceInput } from "./nonce.js";
 export { SpendLedger, utcDay, sellerKey, type LedgerFile, type LedgerCaps, type LedgerRefusal, type LedgerRule, type Reservation, type SellerHistory } from "./ledger.js";
 export { receiptWarnings } from "./receipt.js";
+export { PayoutProofs, proofNames, parseProofRecord, type PayoutProofCheck, type PayoutProofOutcome, type PayoutProofOptions } from "./payout-proof.js";
 export { WARNING_REASONS, isFormatWarning, type WarningReason } from "./validators/content_type.js";
 export type { Verdict, IndexCheck } from "./index-client.js";
 export type { ValidatorName } from "./taxonomy.js";
