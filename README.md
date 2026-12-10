@@ -162,6 +162,7 @@ rule; nothing is signed, no row goes to the index, and the receipt carries the q
 | `approveAbove` | none | `needs_approval` | Above it, a person has to say yes: call again with `{ approved: true }`. |
 | `frozen` (or a `frozen` file) | `false` | `frozen` | Every payment, until cleared. |
 | `refuseUnknownPayTo` | `false` | `refused_pay_to` | A pay-to address the index has not seen the seller use. Default: a warning. |
+| `payoutProofs` | `false` | `refused_pay_to` | A pay-to the seller's own DNS payout proof leaves out. See [Seller payout proofs](#seller-payout-proofs). |
 
 ### Per-day cap
 
@@ -249,6 +250,43 @@ legitimately, so this is a warning by default. `refuseUnknownPayTo: true` (defau
 `refused_pay_to`, before signing; the warning stays on the refused receipt. A seller the index does not know, or knows
 without an address on record, gets neither the warning nor the refusal. The price book keys prices by method, origin
 and path, so a seller that keeps its price and changes its pay-to would otherwise pass without a word.
+
+### Seller payout proofs
+
+> **Experimental.** This follows the payout-proof extension in
+> [x402-foundation/x402#4524](https://github.com/x402-foundation/x402/pull/4524), which is still in review. The option
+> and the receipt fields may change until the extension text settles.
+
+```ts
+safeFetch(account, { maxPerCallUsd: 0.5, payoutProofs: true });
+```
+
+A seller can publish where it gets paid in its own DNS: a `_x402-payto` TXT record, `v=x402payto1; a=<address>`, one
+per address, on its domain or a parent ([x402-foundation/x402#4524](https://github.com/x402-foundation/x402/pull/4524)).
+Whoever controls the domain's DNS publishes it, so a pay-to swapped on a compromised server or proxy is not in it, and a
+wallet the seller rotated to is. With `payoutProofs` on, the proof is read when the index has not seen the quote's
+pay-to for this seller, or has no address for it at all; a pay-to the index knows costs no lookup.
+
+- The seller publishes a proof and the pay-to is not in it: refused with `refused_pay_to` before signing, whatever
+  `refuseUnknownPayTo` says, with a `payout_proof_mismatch` warning (`pay_to`, `proven_pay_to`) on the receipt.
+- The proof lists the pay-to: the call pays with no `unknown_pay_to` warning, and `refuseUnknownPayTo` doesn't refuse
+  it, because the seller has published the address. `receipt.payout_proof` records the check. This is how an honest
+  rotation and a seller the index has no history for look.
+- No proof (shared hosting such as `*.vercel.app`, an IP, or none published): nothing changes.
+- DNS that can't be read (an error status such as SERVFAIL, a timeout, a CNAME that points nowhere): `outcome:
+  "unchecked"`, never read as absent or verified. The index's own warning and `refuseUnknownPayTo` apply as without
+  the option.
+
+`receipt.payout_proof.history` is `"none"`: this client keeps no record of which addresses a proof listed before, so it
+can't hold a newly listed address the way the extension's section 7 describes for verifiers with history. Someone who
+takes over a seller's DNS could list their own address; a monitor that keeps that history catches it, this check
+alone does not.
+
+Lookups go over DNS-over-HTTPS (Cloudflare) through the `fetch` you pass; `payoutProofs: { dohUrl }` picks another
+endpoint and `payoutProofs: { resolveTxt }` your own resolver (e.g. `node:dns/promises`). A proof set is kept for the
+record's TTL, at most a day; a pay-to missing from it gets one live look, at most once a minute per host, so a seller
+that adds its new address to DNS before switching passes. The optional wallet signature on a record (`s=`) is not
+checked: it never changes the outcome, and the receipt says whether the matching record carries one (`signed`).
 
 ### The nonce comes from the intent
 

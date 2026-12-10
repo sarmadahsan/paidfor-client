@@ -1,3 +1,4 @@
+import type { PayoutProofCheck } from "./payout-proof.js";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { writeJsonDurable } from "./fsutil.js";
@@ -60,7 +61,20 @@ export interface PayToWarning {
   message: string;
 }
 
-export type ReceiptWarning = FormatWarning | PayToWarning;
+/**
+ * With `payoutProofs` on: the seller publishes a payout proof (x402-foundation/x402#4524) and the quote's pay-to is not
+ * in it. The call is refused (`refused_pay_to`) and the warning stays on the receipt.
+ */
+export interface PayoutProofWarning {
+  code: "payout_proof_mismatch";
+  /** requirements.payTo, lowercase. */
+  pay_to: string;
+  /** Every address the seller's proof lists, lowercase. */
+  proven_pay_to: string[];
+  message: string;
+}
+
+export type ReceiptWarning = FormatWarning | PayToWarning | PayoutProofWarning;
 
 export interface Receipt {
   v: 1;
@@ -105,6 +119,11 @@ export interface Receipt {
   validator_failures: ValidatorName[];
   /** Warnings that did not by themselves fail the call (0.7.0; absent on older receipts). See ReceiptWarning. */
   warnings?: ReceiptWarning[];
+  /**
+   * With `payoutProofs` on, when the seller's DNS payout proof was read (only for a pay-to the index has not seen this
+   * seller settle to, or a seller it has no address for). Absent otherwise.
+   */
+  payout_proof?: PayoutProofCheck;
   settlement: { header: string | null; version: 1 | 2 | null; parsed: SettlementResponse | null; parse_error: string | null };
   tx_hash: string | null;
   nonce: string | null;

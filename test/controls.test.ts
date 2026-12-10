@@ -361,6 +361,118 @@ describe("the pay-to check against the index", () => {
   });
 });
 
+describe("the seller's DNS payout proof (payoutProofs)", () => {
+  /** The mock seller under a real-looking hostname, and a DNS-over-HTTPS endpoint answering from `records`. */
+  const SELLER = "seller.example";
+  let records: Record<string, string[]> = {};
+  let dohCalls: string[] = [];
+  let dohDown = false;
+  let dohServfail = false;
+  beforeEach(() => {
+    records = {};
+    dohCalls = [];
+    dohDown = false;
+    dohServfail = false;
+  });
+  const routed: typeof globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname === "doh.test") {
+      const name = url.searchParams.get("name") ?? "";
+      dohCalls.push(name);
+      if (dohDown) return new Response("down", { status: 503 });
+      if (dohServfail) return Response.json({ Status: 2 });
+      const recs = records[name];
+      return Response.json(recs ? { Status: 0, Answer: recs.map((r) => ({ type: 16, TTL: 300, data: `"${r}"` })) } : { Status: 3 });
+    }
+    if (url.hostname === SELLER) {
+      const m = new URL(mock.base);
+      url.hostname = m.hostname;
+      url.port = m.port;
+      return globalThis.fetch(input instanceof Request ? new Request(url, input) : url, init);
+    }
+    return globalThis.fetch(input, init);
+  };
+  const proofClient = (o: Partial<SafeFetchOptions> = {}) => client({ fetch: routed, payoutProofs: { dohUrl: "https://doh.test/dns-query" }, ...o });
+  const publish = (...addresses: string[]) => {
+    records[`_x402-payto.${SELLER}`] = addresses.map((a) => `v=x402payto1; a=${a}`);
+  };
+
+  it("a proof that leaves the pay-to out refuses before signing, even with refuseUnknownPayTo off", async () => {
+    listedWithPayTo([OTHER]);
+    publish(OTHER);
+    const err = await refused(proofClient()(`http://${SELLER}/a`));
+    expect(err.code).toBe("refused_pay_to");
+    expect(err.message).toContain(`not in the payout proof ${SELLER} publishes in DNS (${OTHER})`);
+    expect(err.receipt?.warnings).toEqual([expect.objectContaining({ code: "payout_proof_mismatch", pay_to: payTo.toLowerCase(), proven_pay_to: [OTHER] })]);
+    expect(err.receipt?.payout_proof).toMatchObject({ outcome: "mismatch", proven: [OTHER] });
+    expect(mock.st.paidCount).toBe(0);
+  });
+
+  it("a mismatch refuses for a seller the index has no address for too", async () => {
+    publish(OTHER); // index 503
+    const err = await refused(proofClient()(`http://${SELLER}/a`));
+    expect(err.code).toBe("refused_pay_to");
+    expect(mock.st.paidCount).toBe(0);
+  });
+
+  it("a pay-to the proof lists, for a seller the index has no address for, pays and is recorded on the receipt", async () => {
+    publish(payTo);
+    const res = await proofClient({ refuseUnknownPayTo: true })(`http://${SELLER}/a`);
+    expect(res.receipt).toMatchObject({ outcome: "ok", warnings: [], payout_proof: { outcome: "verified", proven: [payTo.toLowerCase()] } });
+    expect(mock.st.paidCount).toBe(1);
+  });
+
+  it("a new pay-to the proof lists drops the unknown_pay_to warning, and refuseUnknownPayTo lets it through", async () => {
+    listedWithPayTo([OTHER]);
+    publish(OTHER, payTo);
+    const res = await proofClient()(`http://${SELLER}/a`);
+    expect(res.receipt).toMatchObject({ outcome: "ok", warnings: [], payout_proof: { outcome: "verified", history: "none" } });
+    const strict = await proofClient({ refuseUnknownPayTo: true })(`http://${SELLER}/b`);
+    expect(strict.receipt).toMatchObject({ outcome: "ok", warnings: [] });
+    expect(mock.st.paidCount).toBe(2);
+  });
+
+  it("a lookup that fails is unchecked and keeps the index's warning: never read as absent or verified", async () => {
+    listedWithPayTo([OTHER]);
+    publish(OTHER, payTo); // the record is there, but the resolver fails: SERVFAIL
+    dohServfail = true;
+    const res = await proofClient()(`http://${SELLER}/a`);
+    expect(res.receipt.payout_proof).toMatchObject({ outcome: "unchecked" });
+    expect(res.receipt.warnings).toEqual([expect.objectContaining({ code: "unknown_pay_to" })]);
+    const err = await refused(proofClient({ refuseUnknownPayTo: true })(`http://${SELLER}/b`));
+    expect(err.code).toBe("refused_pay_to");
+  });
+
+  it("a pay-to the index already knows costs no lookup", async () => {
+    listedWithPayTo([payTo]);
+    publish(OTHER);
+    const res = await proofClient()(`http://${SELLER}/a`);
+    expect(res.receipt).toMatchObject({ outcome: "ok", warnings: [] });
+    expect(res.receipt.payout_proof).toBeUndefined();
+    expect(dohCalls).toEqual([]);
+  });
+
+  it("no proof, or DNS that can't be read, changes nothing", async () => {
+    listedWithPayTo([OTHER]);
+    const none = await proofClient()(`http://${SELLER}/a`);
+    expect(none.receipt.payout_proof).toMatchObject({ outcome: "absent" });
+    expect(none.receipt.warnings?.map((w) => w.code)).toEqual(["unknown_pay_to"]);
+    dohDown = true;
+    const down = await proofClient()(`http://${SELLER}/b`);
+    expect(down.receipt.outcome).toBe("ok");
+    expect(down.receipt.payout_proof).toMatchObject({ outcome: "unchecked", note: expect.stringContaining("503") });
+  });
+
+  it("off by default: no lookup at all", async () => {
+    listedWithPayTo([OTHER]);
+    publish(OTHER);
+    const res = await client({ fetch: routed })(`http://${SELLER}/a`);
+    expect(res.receipt.outcome).toBe("ok");
+    expect(res.receipt.payout_proof).toBeUndefined();
+    expect(dohCalls).toEqual([]);
+  });
+});
+
 describe("the nonce derived from the intent", () => {
   it("is the documented derivation, and the same purchase from a client with no state directory signs the same nonce", async () => {
     const a = await client()(`${mock.base}/a`, {}, { intentId: "lost-state" });
