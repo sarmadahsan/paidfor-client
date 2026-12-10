@@ -283,9 +283,11 @@ takes over a seller's DNS could list their own address; a monitor that keeps tha
 alone does not.
 
 Lookups go over DNS-over-HTTPS (Cloudflare) through the `fetch` you pass; `payoutProofs: { dohUrl }` picks another
-endpoint and `payoutProofs: { resolveTxt }` your own resolver (e.g. `node:dns/promises`). A proof set is kept for the
-record's TTL, at most a day; a pay-to missing from it gets one live look, at most once a minute per host, so a seller
-that adds its new address to DNS before switching passes. The optional wallet signature on a record (`s=`) is not
+endpoint (https, or http on loopback for local testing) and `payoutProofs: { resolveTxt }` your own resolver (e.g.
+`node:dns/promises`); `timeoutMs` applies to either. A proof set is kept for the record's TTL, at most a day; a pay-to
+missing from it, or from a cached "no proof", gets one live look, at most once a minute per host, so a seller that adds
+its new address to DNS before switching passes. A lookup that fails isn't retried for a minute, and the host is
+`unchecked` until then. The optional wallet signature on a record (`s=`) is not
 checked: it never changes the outcome, and the receipt says whether the matching record carries one (`signed`).
 
 ### The nonce comes from the intent
