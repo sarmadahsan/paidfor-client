@@ -35,7 +35,10 @@ export interface PayoutProofCheck {
 }
 
 export interface PayoutProofOptions {
-  /** DNS-over-HTTPS JSON endpoint (Cloudflare and Google style `?name=&type=TXT`). Default Cloudflare. */
+  /**
+   * DNS-over-HTTPS JSON endpoint (Cloudflare and Google style `?name=&type=TXT`). Default Cloudflare. Must be https, or
+   * http on loopback for local testing: anyone on the path of a plain-http lookup could forge a `verified`.
+   */
   dohUrl?: string;
   /** Lookup timeout per name. Default 2000 ms. */
   timeoutMs?: number;
@@ -43,7 +46,8 @@ export interface PayoutProofOptions {
   fetchImpl?: typeof globalThis.fetch;
   /**
    * Resolve TXT records yourself instead of DNS-over-HTTPS, e.g. with node:dns/promises: return each record's strings
-   * joined, `[]` for a name with no TXT records, and throw when the name could not be read.
+   * joined, `[]` for a name with no TXT records, and throw when the name could not be read. `timeoutMs` applies to it
+   * too: a call that hasn't settled by then counts as unread (`unchecked`).
    */
   resolveTxt?: (name: string) => Promise<string[]>;
 }
@@ -52,7 +56,10 @@ export const DEFAULT_DOH = "https://cloudflare-dns.com/dns-query";
 /** A proof set is kept for min(record TTL, 24h), at least a minute. */
 const MAX_SECONDS = 86_400;
 const MIN_SECONDS = 60;
-/** An address missing from a cached set is looked up again live, at most once a minute per host. */
+/**
+ * An address missing from a cached set (or a cached "no proof") is looked up again live, at most once a minute per
+ * host. A lookup that failed is not retried for a minute either: until then the host is `unchecked`.
+ */
 const RECHECK_SECONDS = 60;
 
 /**
@@ -78,6 +85,30 @@ const isSuffix = (name: string): boolean => {
 };
 const ADDRESS_RE = /^(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
 const norm = (a: string): string => (a.startsWith("0x") || a.startsWith("0X") ? a.toLowerCase() : a);
+
+/** https anywhere, or http on this machine (local testing). */
+function isSecureOrLoopback(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+class TimeoutError extends Error {
+  override name = "TimeoutError";
+}
+
+/** Rejects with a TimeoutError if `p` hasn't settled within `ms`. */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new TimeoutError(`timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([p, deadline]).finally(() => clearTimeout(timer));
+}
 
 /** The host and its parents a proof could sit on; empty for IPs, localhost and shared hosting. */
 export function proofNames(host: string): string[] {
@@ -119,11 +150,16 @@ interface Entry {
   malformed: boolean;
   fetchedAt: number;
   until: number;
+  /** Order the lookup started in: a slower, older lookup never replaces a newer one. */
+  seq: number;
 }
 
 /** Per-client cache of sellers' DNS payout proofs. */
 export class PayoutProofs {
   private readonly entries = new Map<string, Entry>();
+  /** When a host's last lookup failed, and why. Cleared by the next lookup that succeeds. */
+  private readonly failed = new Map<string, { at: number; note: string }>();
+  private seq = 0;
   private readonly dohUrl: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -132,6 +168,9 @@ export class PayoutProofs {
 
   constructor(o: PayoutProofOptions & { now?: () => number } = {}) {
     this.dohUrl = o.dohUrl ?? DEFAULT_DOH;
+    if (!o.resolveTxt && !isSecureOrLoopback(this.dohUrl)) {
+      throw new TypeError(`payoutProofs: dohUrl must be https (or http on loopback for local testing), got ${this.dohUrl}`);
+    }
     this.timeoutMs = o.timeoutMs ?? 2000;
     const f = o.fetchImpl ?? globalThis.fetch;
     this.fetchImpl = (...args) => f(...args);
@@ -141,7 +180,11 @@ export class PayoutProofs {
 
   private async query(name: string): Promise<{ texts: string[]; ttl: number }> {
     const owner = `_x402-payto.${name}`;
-    if (this.resolveTxt) return { texts: await this.resolveTxt(owner), ttl: MAX_SECONDS };
+    if (this.resolveTxt) {
+      const texts = await withTimeout(Promise.resolve().then(() => this.resolveTxt!(owner)), this.timeoutMs);
+      if (!Array.isArray(texts) || texts.some((t) => typeof t !== "string")) throw new Error("resolveTxt did not return a list of strings");
+      return { texts, ttl: MAX_SECONDS };
+    }
     const res = await this.fetchImpl(`${this.dohUrl}?name=${encodeURIComponent(owner)}&type=TXT`, {
       headers: { accept: "application/dns-json" },
       signal: AbortSignal.timeout(this.timeoutMs),
@@ -156,10 +199,15 @@ export class PayoutProofs {
     // NXDOMAIN reached through a CNAME: the seller set up a delegation that points nowhere. Unchecked, not absent.
     if (j.Status === 3 && answers.some((a) => a.type === 5)) throw new Error("the _x402-payto CNAME points at a name that doesn't exist");
     const ttls = [...answers, ...(j.Authority ?? [])].map((a) => a.TTL).filter((t): t is number => typeof t === "number");
-    return { texts: answers.filter((a) => a.type === 16).map((a) => joinTxt(String(a.data))), ttl: Math.min(MAX_SECONDS, ...ttls) };
+    const txt = answers.filter((a) => a.type === 16);
+    // A TXT answer we can't read might be the record that lists the address: don't decide without it.
+    if (txt.some((a) => typeof a.data !== "string")) throw new Error("a TXT answer had no readable data");
+    return { texts: txt.map((a) => joinTxt(a.data)), ttl: Math.min(MAX_SECONDS, ...ttls) };
   }
 
   private async load(host: string): Promise<Entry> {
+    const key = host.toLowerCase();
+    const seq = ++this.seq;
     const proofs = new Map<string, { signed: boolean }>();
     let malformed = false;
     let ttl = MAX_SECONDS;
@@ -178,8 +226,11 @@ export class PayoutProofs {
       }
     }
     const now = this.now();
-    const entry: Entry = { proofs, malformed, fetchedAt: now, until: now + Math.max(MIN_SECONDS, Math.min(ttl, MAX_SECONDS)) * 1000 };
-    this.entries.set(host.toLowerCase(), entry);
+    const entry: Entry = { proofs, malformed, fetchedAt: now, until: now + Math.max(MIN_SECONDS, Math.min(ttl, MAX_SECONDS)) * 1000, seq };
+    const current = this.entries.get(key);
+    if (current && current.seq > seq) return current; // a newer lookup already finished: keep it
+    this.entries.set(key, entry);
+    this.failed.delete(key);
     return entry;
   }
 
@@ -194,22 +245,25 @@ export class PayoutProofs {
       if (hit) return { outcome: "verified", names, proven: [...e.proofs.keys()], signed: hit.signed, history: "none" };
       return { outcome: "mismatch", names, proven: [...e.proofs.keys()], history: "none" };
     };
+    const key = host.toLowerCase();
+    let entry = this.entries.get(key);
+    const expired = !entry || this.now() >= entry.until;
+    // An address missing from a cached set, or a cached "no proof", gets one live look before anything is decided: a
+    // seller that just added it to DNS (a rotation done in the published order, or a first proof) passes, and a swap
+    // on the server still doesn't.
+    const recheck = !expired && !entry!.proofs.has(want) && this.now() - entry!.fetchedAt >= RECHECK_SECONDS * 1000;
+    if (!expired && !recheck) return result(entry!);
+    // A lookup for this host failed less than a minute ago: don't make this payment wait on another one, and don't
+    // decide from the stale set either.
+    const failure = this.failed.get(key);
+    if (failure && this.now() - failure.at < RECHECK_SECONDS * 1000) return { outcome: "unchecked", names, note: failure.note, history: "none" };
     try {
-      let entry = this.entries.get(host.toLowerCase());
-      let fresh = false;
-      if (!entry || this.now() >= entry.until) {
-        entry = await this.load(host);
-        fresh = true;
-      }
-      // An address missing from a cached set gets one live look before anything is decided: a seller that just
-      // added it to DNS (a rotation done in the published order) passes, and a swap on the server still doesn't.
-      if (!fresh && entry.proofs.size && !entry.proofs.has(want) && this.now() - entry.fetchedAt >= RECHECK_SECONDS * 1000) {
-        entry = await this.load(host);
-      }
+      entry = await this.load(host);
       return result(entry);
     } catch (e) {
       const name = (e as { name?: string })?.name;
       const note = name === "TimeoutError" || name === "AbortError" ? `timeout after ${this.timeoutMs}ms` : `error: ${e instanceof Error ? e.message : String(e)}`;
+      this.failed.set(key, { at: this.now(), note });
       return { outcome: "unchecked", names, note, history: "none" };
     }
   }
